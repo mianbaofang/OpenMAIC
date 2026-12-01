@@ -58,6 +58,9 @@ const providers = {
   ac: { preset: 'atlascloud', apiKey: 'sk' },
   minimax: { preset: 'minimax', apiKey: 'sk' },
 };
+// MiniMax speaks the Anthropic protocol; an id the built-in catalogue does not
+// list keeps a case about an unknown model true as the catalogue grows.
+const UNKNOWN_ANTHROPIC = 'minimax:MiniMax-not-in-catalogue';
 
 async function configure(
   agent: unknown,
@@ -335,7 +338,7 @@ describe('agent driver model', () => {
     const resolved = await (
       await configure({
         model: 'openai:gpt-5.6-luna',
-        fallback: 'minimax:MiniMax-M3.1-Flash',
+        fallback: UNKNOWN_ANTHROPIC,
       })
     )();
     expect(resolved.wireMaxOutputTokens).toBe(16_384);
@@ -357,7 +360,7 @@ describe('agent driver model', () => {
     {
       name: 'unknown OpenAI primary with an unknown Anthropic fallback',
       model: 'openai:some-model',
-      fallback: 'minimax:MiniMax-M3.1-Flash',
+      fallback: UNKNOWN_ANTHROPIC,
       expectedWireOutput: 32_768,
     },
     {
@@ -379,7 +382,7 @@ describe('agent driver model', () => {
   it.each([
     {
       name: 'an unknown Anthropic fallback',
-      fallback: 'minimax:MiniMax-M3.1-Flash',
+      fallback: UNKNOWN_ANTHROPIC,
       expectedOutput: 32_768,
     },
     {
