@@ -24,8 +24,8 @@ import { runPiDirectorLoop } from '@/lib/chat/pi/director-loop';
 import type { SendEvent } from '@/lib/chat/pi/types';
 import { requestWorkspaceId } from '@/lib/server/model-config/runtime';
 import { resolveModel } from '@/lib/server/resolve-model';
-import { parseUserStageRoutes } from '@/lib/server/model-routes';
-import { apiError } from '@/lib/server/api-response';
+import { providerActionResponse, apiError } from '@/lib/server/api-response';
+import { providerActionRequired } from '@/lib/server/llm-error-response';
 import type { ThinkingConfig } from '@/lib/types/provider';
 import type { StatelessChatRequest } from '@/lib/types/chat';
 import { resolveClassroomWebSearchConfig } from '@/lib/server/web-search-config';
@@ -164,9 +164,6 @@ async function chat(req: NextRequest, principal: OwnerPrincipal): Promise<Respon
       stage: 'chat-adapter',
       requireToolCalling: true,
       workspaceId: await requestWorkspaceId(req),
-      // Honor the classroom-interaction per-stage override the client sends in
-      // `x-model-routes`. A routed stage brings its own key and base URL; otherwise the body credentials are used (never x-* headers).
-      userRoutes: parseUserStageRoutes(req.headers.get('x-model-routes')),
       apiKey: body.apiKey,
       baseUrl: body.baseUrl,
       providerType: body.providerType,
@@ -359,9 +356,17 @@ async function chat(req: NextRequest, principal: OwnerPrincipal): Promise<Respon
 
         log.error('Pi chat stream error:', error);
         try {
+          const failure = providerActionRequired(error);
           await send({
             type: 'error',
-            data: { message: error instanceof Error ? error.message : String(error) },
+            data: failure
+              ? {
+                  errorCode: 'PROVIDER_ACTION_REQUIRED',
+                  reason: failure.reason,
+                  messageKey: failure.messageKey,
+                  message: failure.message,
+                }
+              : { message: error instanceof Error ? error.message : String(error) },
           });
           await writer.close();
         } catch {
@@ -379,6 +384,8 @@ async function chat(req: NextRequest, principal: OwnerPrincipal): Promise<Respon
       },
     });
   } catch (error) {
+    const provider = providerActionResponse(error);
+    if (provider) return provider;
     if (error instanceof PiGeminiNativeRequiredError) {
       return apiError(
         'MODEL_CONFIG_INVALID',
