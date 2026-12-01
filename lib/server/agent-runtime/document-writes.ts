@@ -1,6 +1,9 @@
 import { DocumentVersionError, type DocumentStore } from '@openmaic/storage';
 
+import type { AppDocumentOutline } from '@/lib/document-store/persistence-types';
 import type { Scene, Stage } from '@/lib/types/stage';
+
+import { syncOutlineToPages, type OutlineBriefs, type OutlineSync } from './course-outline-sync';
 
 /**
  * Incremental scene writes land only in already-current documents (see the
@@ -46,4 +49,28 @@ export async function putSceneBringingCurrent(
     scenes.sort((a, b) => a.order - b.order);
     await store.saveDocument({ ...doc, scenes });
   }
+}
+
+/**
+ * Bring the stored outline snapshot back in line with the course's pages after
+ * a page write (see course-outline-sync.ts). The document is loaded after that
+ * write, so the save carries every page other writers persisted meanwhile, and
+ * nothing is written when the snapshot already lists every page. A course that
+ * is still being generated keeps its plan: the result is `undefined`.
+ */
+export async function syncOutlineAfterPageWrite(
+  store: DocumentStore<Scene, Stage>,
+  stageId: string,
+  briefs?: OutlineBriefs,
+): Promise<OutlineSync | undefined> {
+  const doc = await store.loadDocument(stageId);
+  if (!doc) return undefined;
+  const sync = syncOutlineToPages(
+    doc.scenes,
+    doc.outline as AppDocumentOutline | undefined,
+    briefs,
+  );
+  if (!sync?.changed) return sync;
+  await store.saveDocument({ ...doc, outline: sync.outline });
+  return sync;
 }

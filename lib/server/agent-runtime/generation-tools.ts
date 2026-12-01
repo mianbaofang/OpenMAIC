@@ -14,7 +14,8 @@ import {
   type SceneGenerationContext,
 } from '@openmaic/generation';
 
-import { putSceneBringingCurrent } from './document-writes';
+import { putSceneBringingCurrent, syncOutlineAfterPageWrite } from './document-writes';
+import { syncOutlineToPages, type OutlineSync } from './course-outline-sync';
 
 import type { AppDocumentOutline } from '@/lib/document-store/persistence-types';
 import type { SceneOutline } from '@/lib/types/generation';
@@ -527,9 +528,26 @@ export function buildGenerationTools(deps: GenerationToolDeps): AgentTool<never,
       });
       if (!built) return result('Page assembly failed; nothing was written.', {}, true);
       const scene = built as Scene;
-      await runStageMutation(signal, () =>
-        putSceneBringingCurrent(deps.store, params.stageId, scene),
-      );
+      // The page's outline entry travels with it, so a course the agent grows
+      // never keeps a snapshot that describes only its original plan. The page
+      // is what this call owes: a snapshot that cannot be written is reported.
+      let outlineSync: OutlineSync | { error: string } | undefined;
+      await runStageMutation(signal, async () => {
+        await putSceneBringingCurrent(deps.store, params.stageId, scene);
+        try {
+          outlineSync = await syncOutlineAfterPageWrite(
+            deps.store,
+            params.stageId,
+            new Map([[scene.id, outline]]),
+          );
+        } catch (error) {
+          outlineSync = { error: error instanceof Error ? error.message : String(error) };
+        }
+      });
+      const outlineNote =
+        outlineSync && 'error' in outlineSync
+          ? ` The outline snapshot could not be updated (${outlineSync.error}); repair it with edit_deck op sync_outline.`
+          : '';
       const skill = deps.getActiveSkill?.() ?? null;
       const afterWrite = await deps.store.loadDocument(params.stageId);
       const skillViolations =
@@ -562,7 +580,7 @@ export function buildGenerationTools(deps: GenerationToolDeps): AgentTool<never,
           mediaPlaceholders.length
             ? ` ${mediaPlaceholders.length} media placeholder(s) still render as skeletons.`
             : ''
-        }${runtimeFeedback}`,
+        }${runtimeFeedback}${outlineNote}`,
         {
           sceneId: scene.id,
           order: scene.order,
@@ -571,6 +589,14 @@ export function buildGenerationTools(deps: GenerationToolDeps): AgentTool<never,
           skill: skill?.id,
           ...(skillViolations.length ? { skillViolations } : {}),
           ...(mediaPlaceholders.length ? { mediaPlaceholders } : {}),
+          ...(outlineSync
+            ? {
+                outline:
+                  'error' in outlineSync
+                    ? outlineSync
+                    : { entries: outlineSync.outline.outlines.length },
+              }
+            : {}),
         },
       );
     },
@@ -711,12 +737,31 @@ export function buildGenerationTools(deps: GenerationToolDeps): AgentTool<never,
         createdAt: now,
         updatedAt: now,
       } as Scene;
+      // The copy gets an outline entry of its own, carrying the template's brief.
+      const templateEntry = shifted.outline?.outlines?.find(
+        (item) => item.id === template.outlineId || item.order === template.order,
+      );
+      const scenesWithCopy = [...shifted.scenes, created].sort((a, b) => a.order - b.order);
+      const outline =
+        syncOutlineToPages(
+          scenesWithCopy,
+          shifted.outline,
+          new Map([
+            [
+              created.id,
+              {
+                id,
+                order: at,
+                title: created.title,
+                type: created.type as SceneOutline['type'],
+                description: templateEntry?.description || created.title,
+                keyPoints: templateEntry?.keyPoints ?? [],
+              },
+            ],
+          ]),
+        )?.outline ?? shifted.outline;
       await runStageMutation(signal, () =>
-        deps.store.saveDocument({
-          ...doc,
-          scenes: [...shifted.scenes, created].sort((a, b) => a.order - b.order),
-          outline: shifted.outline,
-        }),
+        deps.store.saveDocument({ ...doc, scenes: scenesWithCopy, outline }),
       );
       deps.onCheckpoint({
         tool: 'duplicate_scene',

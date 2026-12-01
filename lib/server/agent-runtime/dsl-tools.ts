@@ -5,9 +5,11 @@ import type { AgentTool } from '@earendil-works/pi-agent-core';
 import type { Action } from '@/lib/types/action';
 import type { Scene, SlideContent } from '@/lib/types/stage';
 import { validateAppScene } from '@/lib/document-store/validators';
+import type { AppDocumentOutline } from '@/lib/document-store/persistence-types';
 import type { CourseDocument, CourseToolDeps } from './course-tools';
 import { putSceneBringingCurrent } from './document-writes';
 import { runStageMutation } from './mutation-fence';
+import { outlineDrift } from './course-outline-sync';
 import {
   applyJsonPointerEdit,
   applySlideEdit,
@@ -247,18 +249,27 @@ function sceneTree(scene: Scene) {
 
 function treeAt(doc: CourseDocument, resolved: ResolvedPath): unknown {
   if (resolved.kind === 'course') {
+    const outline = doc.outline as AppDocumentOutline | undefined;
+    const drift = outlineDrift(doc.scenes, outline);
     return {
       stage: {
         id: doc.stage.id,
         name: doc.stage.name,
         description: doc.stage.description,
       },
-      outline: doc.outline
+      outline: outline
         ? {
             present: true,
-            entries: Array.isArray((doc.outline as { outlines?: unknown[] }).outlines)
-              ? ((doc.outline as { outlines: unknown[] }).outlines.length ?? 0)
-              : undefined,
+            entries: Array.isArray(outline.outlines) ? outline.outlines.length : undefined,
+            pages: doc.scenes.length,
+            drift,
+            // The page tools keep the outline in step with the pages; a course
+            // that outgrew its snapshot before they did says how to repair it.
+            ...(drift === 'stale'
+              ? {
+                  note: 'The outline no longer describes the pages; repair it with edit_deck op sync_outline.',
+                }
+              : {}),
           }
         : { present: false },
       scenes: [...doc.scenes].sort((a, b) => a.order - b.order).map(sceneTree),

@@ -5,6 +5,7 @@ import type { AgentTool } from '@earendil-works/pi-agent-core';
 import type { AppDocumentOutline } from '@/lib/document-store/persistence-types';
 import type { Scene } from '@/lib/types/stage';
 import { matchOutlineEntries } from '../course-outline-union';
+import { outlineFollowsPages, syncOutlineToPages } from '../course-outline-sync';
 import { putSceneBringingCurrent } from '../document-writes';
 import { createBlankScene } from './apply';
 import type { CourseToolDeps } from '../course-tools';
@@ -34,6 +35,7 @@ const DeckParams = Type.Object({
     Type.Literal('insert'),
     Type.Literal('delete'),
     Type.Literal('reorder'),
+    Type.Literal('sync_outline'),
   ]),
   sceneId: Type.Optional(Type.String()),
   order: Type.Optional(Type.Integer({ minimum: 1 })),
@@ -173,7 +175,8 @@ export function buildCourseAudioAndDeckTools(deps: CourseToolDeps): AgentTool<ne
   const editDeck: AgentTool<typeof DeckParams> = {
     name: 'edit_deck',
     label: 'Edit course pages',
-    description: 'Retitle, insert, delete, or reorder pages without regenerating their content.',
+    description:
+      'Retitle, insert, delete, or reorder pages without regenerating their content. op sync_outline lists every page in the stored outline again when read_stage reports the outline out of step.',
     parameters: DeckParams,
     async execute(_callId, params, signal) {
       const doc = await deps.store.loadDocument(params.stageId);
@@ -215,11 +218,13 @@ export function buildCourseAudioAndDeckTools(deps: CourseToolDeps): AgentTool<ne
           title: params.title?.trim() || `Page ${at}`,
           type: params.type ?? 'slide',
         });
+        const scenesWithPage = [...shifted.scenes, created].sort((a, b) => a.order - b.order);
         await runStageMutation(signal, () =>
           deps.store.saveDocument({
             ...doc,
-            scenes: [...shifted.scenes, created].sort((a, b) => a.order - b.order),
-            outline: shifted.outline,
+            scenes: scenesWithPage,
+            outline:
+              syncOutlineToPages(scenesWithPage, shifted.outline)?.outline ?? shifted.outline,
           }),
         );
         deps.onCheckpoint({
@@ -250,6 +255,33 @@ export function buildCourseAudioAndDeckTools(deps: CourseToolDeps): AgentTool<ne
           detail: `deleted ${scene.id}`,
         });
         return result(`Deleted page "${scene.title}".`, { pageCount: next.scenes.length });
+      }
+      if (params.op === 'sync_outline') {
+        // A course still being generated is described by its plan: the entries
+        // without a page are the pages still to come.
+        if (!outlineFollowsPages(outline))
+          return result(
+            'The course is still being generated, so its outline is the plan and stays as it is.',
+            { pages: scenes.length },
+            true,
+          );
+        const sync = syncOutlineToPages(scenes, outline);
+        if (!sync?.changed)
+          return result(`The outline already lists all ${scenes.length} page(s).`, {
+            pages: scenes.length,
+          });
+        await runStageMutation(signal, () =>
+          deps.store.saveDocument({ ...doc, outline: sync.outline }),
+        );
+        deps.onCheckpoint({
+          tool: 'edit_deck',
+          stageId: params.stageId,
+          detail: `outline synced to ${scenes.length} pages`,
+        });
+        return result(
+          `The outline now lists all ${scenes.length} page(s): ${sync.added} added, ${sync.updated} updated, ${sync.dropped} dropped.`,
+          { pages: scenes.length, added: sync.added, updated: sync.updated, dropped: sync.dropped },
+        );
       }
       if (!params.orderedIds?.length) return result('reorder needs orderedIds.', {}, true);
       const byId = new Map(scenes.map((scene) => [scene.id, scene]));
