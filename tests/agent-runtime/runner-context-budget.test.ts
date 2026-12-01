@@ -423,7 +423,7 @@ describe('runner context budget block', () => {
     expect(store.requeueSession).not.toHaveBeenCalled();
   };
 
-  it('blocks an over-budget prompt when the summary fails, without sending or writing a boundary', async () => {
+  it('continues with a durable lossy cut when the summary fails', async () => {
     mocks.createCallLlmStreamFn.mockReturnValue((() => {
       summaryCalls += 1;
       throw new Error('summary provider unavailable');
@@ -439,25 +439,39 @@ describe('runner context budget block', () => {
       const seen = await runOnce(tree, store, meta);
 
       expect(summaryCalls).toBeGreaterThan(0);
-      expect(seen.views).toHaveLength(0);
-      expect(await entriesOf(tree, 'compaction')).toHaveLength(0);
-      expectBlockedOnce(store, 'summary_failed');
-      // One line explains the block, with the cause as metadata only.
-      const blockedLine = String(
-        warn.mock.calls.find(([line]) => String(line).includes('context admission blocked'))?.[0],
-      );
-      const blocked = JSON.parse(blockedLine.slice(blockedLine.indexOf('{')));
-      expect(blocked).toMatchObject({
-        reason: 'summary_failed',
-        summaryFailure: {
-          errorName: 'Error',
-          timeoutOrAbort: false,
-          modelRoute: 'agent slot model test:driver-model',
-        },
+      expect(seen.views).toHaveLength(1);
+      expect(seen.views[0]?.[0]?.role).toBe('compactionSummary');
+      expect(seen.views[0]!.length).toBeLessThan(history.length);
+      const compactions = await entriesOf(tree, 'compaction');
+      expect(compactions).toHaveLength(1);
+      expect(compactions[0]).toMatchObject({
+        type: 'compaction',
+        details: expect.objectContaining({ lossy: true, reason: 'summary_failed' }),
       });
-      expect(blocked.summaryFailure).not.toHaveProperty('message');
-      expect(blockedLine).not.toContain('summary provider unavailable');
-      expect(blockedLine).not.toContain('question 0');
+      // Raw entries are never deleted; only the recovered model view is cut.
+      expect((await entriesOf(tree, 'message')).length).toBeGreaterThan(history.length);
+      expect(store.finishSession).toHaveBeenCalledWith(
+        SESSION_ID,
+        WORKER_ID,
+        expect.objectContaining({ status: 'succeeded' }),
+      );
+      expect(
+        store.appendRunEvent.mock.calls.some(
+          (call) =>
+            call[2].type === 'context_compacted' &&
+            call[2].data?.lossy === true &&
+            typeof call[2].data?.summary === 'string' &&
+            call[2].data.summary.length > 0,
+        ),
+      ).toBe(true);
+      expect(warn).toHaveBeenCalledWith(
+        '[compaction] summary failed; applied durable lossy fallback',
+      );
+      expect(
+        warn.mock.calls.some(([line]) => String(line).includes('context admission blocked')),
+      ).toBe(false);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('summary provider unavailable');
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('question 0');
     } finally {
       error.mockRestore();
       warn.mockRestore();

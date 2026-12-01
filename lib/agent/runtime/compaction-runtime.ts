@@ -72,6 +72,8 @@ export interface CompactionEvent {
   summary: string;
   /** Summary model calls this compaction made (chunks + final summary). */
   summaryCalls: number;
+  /** True when the model view was reduced without an LLM-generated summary. */
+  lossy?: boolean;
 }
 
 /**
@@ -391,6 +393,10 @@ const reportedKeepClamps = new Set<string>();
 const LOSSY_SUMMARY =
   'Older oversized tool output was omitted by the emergency context compactor. ' +
   'Its durable identifiers and error status were retained; re-read source data if exact output is needed.';
+const SUMMARY_FAILED_FALLBACK =
+  'Automatic summarization failed. Older messages were omitted from the model context so this ' +
+  'session can continue; the full transcript remains stored. Re-read course data or ask for a ' +
+  'recap if an omitted detail is needed.';
 const OMITTED_TEXT = '[Oversized historical content omitted during emergency context compaction.]';
 
 function buildCompactedView(
@@ -575,6 +581,7 @@ export function createCompactionRuntime(opts: CreateCompactionRuntimeOptions): C
   } as unknown as Models;
 
   let disposed = false;
+  const durable = opts.compactionSession?.required === true;
   const trace: CompactionTrace = {
     enabled: true,
     contextWindow,
@@ -811,7 +818,12 @@ export function createCompactionRuntime(opts: CreateCompactionRuntimeOptions): C
     }
     return { preparation, chunkCalls };
   };
-  const recordSummaryFailure = (error: unknown, messages: AgentMessage[], signal?: AbortSignal) => {
+  const recordSummaryFailure = async (
+    error: unknown,
+    messages: AgentMessage[],
+    signal?: AbortSignal,
+    fallback?: { session: Session; firstKeptEntryId: string; tokensBefore: number },
+  ) => {
     const failure = describeSummaryFailure(error, {
       modelRoute: opts.modelRouteLabel ?? opts.label,
       aborted: signal?.aborted,
@@ -820,11 +832,59 @@ export function createCompactionRuntime(opts: CreateCompactionRuntimeOptions): C
     trace.lastSummaryFailure = failure;
     // Metadata only: never the summarized history, the prompt, or a summary.
     console.warn('[compaction] summary failed; checking context budget', failure);
-    return recoverSummaryFailure(messages, signal);
+    return recoverSummaryFailure(messages, signal, fallback);
   };
-  const recoverSummaryFailure = (messages: AgentMessage[], signal?: AbortSignal) => {
+  const recoverSummaryFailure = async (
+    messages: AgentMessage[],
+    signal?: AbortSignal,
+    fallback?: { session: Session; firstKeptEntryId: string; tokensBefore: number },
+  ) => {
     if (signal?.aborted) throw signal.reason ?? new Error('Compaction aborted');
-    // Never pass an oversized transcript through merely because summarization failed.
+    if (fallback && durable) {
+      // The selected cut was already sized to fit with a summary allowance. A
+      // short deterministic marker uses less space than that allowance, so the
+      // recent tail remains usable even when the provider cannot summarize.
+      // Raw entries stay in the tree; only the model view moves past them.
+      const degraded = buildCompactedView(await fallback.session.getBranch(), {
+        summary: SUMMARY_FAILED_FALLBACK,
+        firstKeptEntryId: fallback.firstKeptEntryId,
+        tokensBefore: fallback.tokensBefore,
+      });
+      const tokensAfter = estimate(degraded);
+      if (tokensAfter >= targetTokens) throw new ContextBudgetError('still_oversized');
+      const event: CompactionEvent = {
+        tokensBefore: fallback.tokensBefore,
+        tokensAfter,
+        messagesBefore: messages.length,
+        messagesAfter: degraded.length,
+        firstKeptEntryId: fallback.firstKeptEntryId,
+        summary: SUMMARY_FAILED_FALLBACK,
+        summaryCalls: 0,
+        lossy: true,
+      };
+      await fallback.session.appendCompaction(
+        SUMMARY_FAILED_FALLBACK,
+        fallback.firstKeptEntryId,
+        fallback.tokensBefore,
+        {
+          lossy: true,
+          reason: 'summary_failed',
+          tokensAfter,
+          messagesBefore: event.messagesBefore,
+          messagesAfter: event.messagesAfter,
+        },
+      );
+      const persisted = (await fallback.session.buildContext()).messages;
+      assertFits(persisted);
+      trace.triggerCount += 1;
+      trace.events.push(event);
+      console.warn('[compaction] summary failed; applied durable lossy fallback');
+      opts.onCompaction?.(event);
+      return persisted;
+    }
+    // Stateless callers may continue with an unchanged under-budget view. A
+    // durable session must never send an oversized transcript just because the
+    // summary failed.
     if (estimate(messages) >= targetTokens) throw new ContextBudgetError('summary_failed');
     return messages;
   };
@@ -834,7 +894,6 @@ export function createCompactionRuntime(opts: CreateCompactionRuntimeOptions): C
       if (effectiveOutputTokens >= contextWindow)
         throw new ContextBudgetError('invalid_output_budget');
       if (!settings.enabled) return assertFits(messages);
-      const durable = opts.compactionSession?.required === true;
       try {
         let session: Session;
         if (opts.compactionSession) {
@@ -890,7 +949,11 @@ export function createCompactionRuntime(opts: CreateCompactionRuntimeOptions): C
           ({ preparation, chunkCalls } = await boundSummaryRequests(selection.preparation, signal));
         } catch (error) {
           if (signal?.aborted) throw error;
-          return recordSummaryFailure(error, beforeContext.messages, signal);
+          return recordSummaryFailure(error, beforeContext.messages, signal, {
+            session,
+            firstKeptEntryId: selection.preparation.firstKeptEntryId,
+            tokensBefore,
+          });
         }
         const finalCalls = preparation.isSplitTurn ? 2 : 1;
         const summaryCalls = chunkCalls + finalCalls;
@@ -906,11 +969,19 @@ export function createCompactionRuntime(opts: CreateCompactionRuntimeOptions): C
             'off',
           );
         } catch (error) {
-          return recordSummaryFailure(error, beforeContext.messages, signal);
+          return recordSummaryFailure(error, beforeContext.messages, signal, {
+            session,
+            firstKeptEntryId: selection.preparation.firstKeptEntryId,
+            tokensBefore,
+          });
         }
         if (!compactResult.ok) {
           // Failure is not permission to bypass context admission.
-          return recordSummaryFailure(compactResult.error, beforeContext.messages, signal);
+          return recordSummaryFailure(compactResult.error, beforeContext.messages, signal, {
+            session,
+            firstKeptEntryId: selection.preparation.firstKeptEntryId,
+            tokensBefore,
+          });
         }
 
         const result = compactResult.value;

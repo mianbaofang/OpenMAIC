@@ -365,11 +365,13 @@ describe('agent runtime compaction runtime', () => {
     runtime.dispose();
   });
 
-  it('blocks an oversized required context when summary fails without altering history', async () => {
+  it('applies a durable lossy cut when summary fails and preserves the raw history', async () => {
     const session = await new InMemorySessionRepo().create({ id: 'summary-provider-failure' });
     const raw = longHistory();
+    const snapshot = structuredClone(raw);
     for (const message of raw) await session.appendMessage(message);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const onCompaction = vi.fn();
     const runtime = createAgentCompactionRuntime({
       streamFn: (() => {
         throw new Error('summary provider unavailable');
@@ -377,23 +379,67 @@ describe('agent runtime compaction runtime', () => {
       contextWindow: 600,
       settings: { enabled: true, reserveTokens: 120, keepRecentTokens: 120 },
       compactionSession: { required: true, acquire: async () => session },
+      onCompaction,
     });
 
-    await expect(runtime.transformContext(raw)).rejects.toThrow('CONTEXT_BUDGET_EXCEEDED');
-    expect((await session.buildContext()).messages).toEqual(raw);
+    const compacted = await runtime.transformContext(raw);
+    expect(compacted[0]?.role).toBe('compactionSummary');
+    expect(compacted.length).toBeLessThan(raw.length);
+    expect(estimateFullContextTokens({ messages: convertToLlm(compacted) })).toBeLessThan(480);
+    expect(raw).toEqual(snapshot);
+    expect((await session.buildContext()).messages).toEqual(compacted);
+    const entries = await session.getEntries();
+    expect(entries.filter((entry) => entry.type === 'message')).toHaveLength(raw.length);
+    expect(entries.filter((entry) => entry.type === 'compaction')).toEqual([
+      expect.objectContaining({
+        type: 'compaction',
+        details: expect.objectContaining({ lossy: true, reason: 'summary_failed' }),
+      }),
+    ]);
     expect(runtime.getTrace()).toMatchObject({
-      triggerCount: 0,
+      triggerCount: 1,
       lastSummaryFailure: {
         errorName: 'Error',
         timeoutOrAbort: false,
         modelRoute: 'agent-runtime',
       },
+      events: [expect.objectContaining({ lossy: true, summaryCalls: 0 })],
     });
-    expect((await session.getEntries()).some((entry) => entry.type === 'compaction')).toBe(false);
+    expect(onCompaction).toHaveBeenCalledWith(expect.objectContaining({ lossy: true }));
     expect(warn).toHaveBeenCalledWith(
       '[compaction] summary failed; checking context budget',
       expect.objectContaining({ errorName: 'Error', timeoutOrAbort: false }),
     );
+    expect(warn).toHaveBeenCalledWith(
+      '[compaction] summary failed; applied durable lossy fallback',
+    );
+    runtime.dispose();
+    warn.mockRestore();
+  });
+
+  it('does not continue when the durable fallback boundary cannot be stored', async () => {
+    const session = await new InMemorySessionRepo().create();
+    const raw = longHistory();
+    for (const message of raw) await session.appendMessage(message);
+    vi.spyOn(session, 'appendCompaction').mockRejectedValue(
+      new Error('PG CompactionEntry INSERT failed'),
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const onCompaction = vi.fn();
+    const runtime = createAgentCompactionRuntime({
+      streamFn: (() => {
+        throw new Error('summary provider unavailable');
+      }) as StreamFn,
+      contextWindow: 600,
+      settings: { enabled: true, reserveTokens: 120, keepRecentTokens: 120 },
+      compactionSession: { required: true, acquire: async () => session },
+      onCompaction,
+    });
+
+    await expect(runtime.transformContext(raw)).rejects.toThrow('PG CompactionEntry INSERT failed');
+    expect((await session.buildContext()).messages).toEqual(raw);
+    expect((await session.getEntries()).some((entry) => entry.type === 'compaction')).toBe(false);
+    expect(onCompaction).not.toHaveBeenCalled();
     runtime.dispose();
     warn.mockRestore();
   });
@@ -427,9 +473,7 @@ describe('agent runtime compaction runtime', () => {
   });
 
   it('logs a summary failure as metadata without conversation text', async () => {
-    const session = await new InMemorySessionRepo().create();
     const raw = longHistory();
-    for (const message of raw) await session.appendMessage(message);
     // A multiline quote of two history messages, as a provider might echo it.
     const secret = `${String((raw[3] as { content: unknown }).content)}\n\n${String(
       (raw[4] as { content: unknown }).content,
@@ -452,6 +496,8 @@ describe('agent runtime compaction runtime', () => {
         return stream;
       }) as StreamFn;
     const run = async (streamFn: StreamFn) => {
+      const session = await new InMemorySessionRepo().create();
+      for (const message of raw) await session.appendMessage(message);
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       const runtime = createAgentCompactionRuntime({
         streamFn,
@@ -461,14 +507,18 @@ describe('agent runtime compaction runtime', () => {
         compactionSession: { required: true, acquire: async () => session },
       });
       try {
-        await expect(runtime.transformContext(raw)).rejects.toMatchObject({
-          reason: 'summary_failed',
-        });
+        const compacted = await runtime.transformContext(raw);
+        expect(compacted[0]?.role).toBe('compactionSummary');
         const calls = warn.mock.calls.filter(([line]) =>
-          String(line).startsWith('[compaction] summary failed'),
+          String(line).startsWith('[compaction] summary failed; checking context budget'),
         );
         expect(calls).toHaveLength(1);
-        return { logged: calls[0]![1], trace: runtime.getTrace() };
+        return {
+          logged: calls[0]![1],
+          trace: runtime.getTrace(),
+          compactions: (await session.getEntries()).filter((entry) => entry.type === 'compaction')
+            .length,
+        };
       } finally {
         runtime.dispose();
         warn.mockRestore();
@@ -505,10 +555,11 @@ describe('agent runtime compaction runtime', () => {
       providerCode: 'MODEL_REQUEST_IDLE_TIMEOUT',
       timeoutOrAbort: true,
     });
-    expect((await session.getEntries()).some((entry) => entry.type === 'compaction')).toBe(false);
+    expect(provider.compactions).toBe(1);
+    expect(echoed.compactions).toBe(1);
   });
 
-  it('also blocks when the summary stream settles with an error result instead of throwing', async () => {
+  it('also falls back when the summary stream settles with an error result instead of throwing', async () => {
     const session = await new InMemorySessionRepo().create();
     const raw = longHistory();
     for (const message of raw) await session.appendMessage(message);
@@ -534,11 +585,11 @@ describe('agent runtime compaction runtime', () => {
       compactionSession: { required: true, acquire: async () => session },
     });
     try {
-      await expect(runtime.transformContext(raw)).rejects.toMatchObject({
-        reason: 'summary_failed',
-      });
-      expect((await session.buildContext()).messages).toEqual(raw);
-      expect((await session.getEntries()).filter((e) => e.type === 'compaction')).toHaveLength(0);
+      const compacted = await runtime.transformContext(raw);
+      expect(compacted[0]?.role).toBe('compactionSummary');
+      expect(compacted.length).toBeLessThan(raw.length);
+      expect((await session.buildContext()).messages).toEqual(compacted);
+      expect((await session.getEntries()).filter((e) => e.type === 'compaction')).toHaveLength(1);
     } finally {
       runtime.dispose();
     }
@@ -764,7 +815,7 @@ describe('agent runtime compaction runtime', () => {
     }
   });
 
-  it('blocks before any summary call when chunking would exceed the call bound', async () => {
+  it('falls back before any summary call when chunking would exceed the call bound', async () => {
     const session = await new InMemorySessionRepo().create();
     const history = Array.from({ length: 400 }, (_, index) =>
       index % 2 === 0
@@ -784,15 +835,17 @@ describe('agent runtime compaction runtime', () => {
     });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
-      await expect(runtime.transformContext(history)).rejects.toMatchObject({
-        reason: 'summary_failed',
-      });
+      const compacted = await runtime.transformContext(history);
+      expect(compacted[0]?.role).toBe('compactionSummary');
+      expect(compacted.length).toBeLessThan(history.length);
       expect(summarize).not.toHaveBeenCalled();
       expect(runtime.getTrace().lastSummaryFailure).toMatchObject({
         errorName: 'SummaryInputTooLargeError',
         errorCode: 'chunk_limit',
       });
-      expect((await session.getEntries()).some((entry) => entry.type === 'compaction')).toBe(false);
+      expect(
+        (await session.getEntries()).filter((entry) => entry.type === 'compaction'),
+      ).toHaveLength(1);
     } finally {
       runtime.dispose();
       warn.mockRestore();

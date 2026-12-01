@@ -2059,6 +2059,7 @@ async function executeSession(
             tokensAfter: event.tokensAfter,
             messagesBefore: event.messagesBefore,
             messagesAfter: event.messagesAfter,
+            ...(event.lossy ? { lossy: true } : {}),
           });
         },
       });
