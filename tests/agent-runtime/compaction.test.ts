@@ -878,15 +878,17 @@ describe('agent runtime compaction runtime', () => {
     });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
-      await expect(runtime.transformContext(history)).rejects.toMatchObject({
-        reason: 'summary_input_too_large',
-      });
+      // Local patch: the durable lossy cut drops the oversized message from
+      // the model view (raw entries stay stored) instead of blocking.
+      const compacted = await runtime.transformContext(history);
+      expect(compacted[0]?.role).toBe('compactionSummary');
+      expect(compacted.length).toBeLessThan(history.length);
       expect(summarize).not.toHaveBeenCalled();
       expect(runtime.getTrace().lastSummaryFailure).toMatchObject({
         errorName: 'SummaryInputTooLargeError',
         errorCode: 'message_too_large',
       });
-      expect((await session.getEntries()).some((entry) => entry.type === 'compaction')).toBe(false);
+      expect((await session.getEntries()).some((entry) => entry.type === 'compaction')).toBe(true);
     } finally {
       runtime.dispose();
       warn.mockRestore();

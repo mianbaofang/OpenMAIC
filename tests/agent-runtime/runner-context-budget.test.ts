@@ -478,11 +478,11 @@ describe('runner context budget block', () => {
     }
   });
 
-  it('blocks without a summary call when one history message is too large to summarize', async () => {
+  it('continues with a durable lossy cut when one history message is too large to summarize', async () => {
     // A single message larger than any summary chunk, followed by a short tail
     // that fits in the kept suffix. The plan rejects before paying for any
-    // summary call; `summary_input_too_large` (not `summary_failed`) is used
-    // so the runner does not schedule an unattended retry.
+    // summary call; the local durable lossy fallback cuts past the oversized
+    // message from the model view (raw entries stay stored) and continues.
     const history: AgentMessage[] = [
       {
         role: 'user',
@@ -501,23 +501,31 @@ describe('runner context budget block', () => {
     try {
       const seen = await runOnce(tree, store, meta);
 
-      // Planned, not attempted: no summary call is paid for.
+      // Planned, not attempted: no summary call is paid for. The durable
+      // lossy cut keeps the fitting tail; raw entries are never deleted.
       expect(summaryCalls).toBe(0);
-      expect(seen.views).toHaveLength(0);
-      expect(await entriesOf(tree, 'compaction')).toHaveLength(0);
-      expectBlockedOnce(store, 'summary_input_too_large');
-      const blockedLine = String(
-        warn.mock.calls.find(([line]) => String(line).includes('context admission blocked'))?.[0],
-      );
-      const blocked = JSON.parse(blockedLine.slice(blockedLine.indexOf('{')));
-      expect(blocked).toMatchObject({
-        reason: 'summary_input_too_large',
-        summaryFailure: {
-          errorName: 'SummaryInputTooLargeError',
-          timeoutOrAbort: false,
-          modelRoute: 'agent slot model test:driver-model',
-        },
+      expect(seen.views).toHaveLength(1);
+      expect(seen.views[0]?.[0]?.role).toBe('compactionSummary');
+      const viewText = JSON.stringify(seen.views[0]);
+      expect(viewText).not.toContain('giant');
+      expect(seen.views[0]!.length).toBeLessThanOrEqual(history.length);
+      const compactions = await entriesOf(tree, 'compaction');
+      expect(compactions).toHaveLength(1);
+      expect(compactions[0]).toMatchObject({
+        type: 'compaction',
+        details: expect.objectContaining({ lossy: true, reason: 'summary_input_too_large' }),
       });
+      expect((await entriesOf(tree, 'message')).length).toBeGreaterThan(history.length);
+      expect(store.finishSession).toHaveBeenCalledWith(
+        SESSION_ID,
+        WORKER_ID,
+        expect.objectContaining({ status: 'succeeded' }),
+      );
+      expect(
+        warn.mock.calls.some(([line]) =>
+          String(line).includes('[compaction] summary failed; applied durable lossy fallback'),
+        ),
+      ).toBe(true);
     } finally {
       error.mockRestore();
       warn.mockRestore();
