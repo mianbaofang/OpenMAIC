@@ -832,11 +832,21 @@ export function createCompactionRuntime(opts: CreateCompactionRuntimeOptions): C
     trace.lastSummaryFailure = failure;
     // Metadata only: never the summarized history, the prompt, or a summary.
     console.warn('[compaction] summary failed; checking context budget', failure);
-    return recoverSummaryFailure(messages, signal, fallback);
+<    return recoverSummaryFailure(
+      messages,
+      signal,
+      // Planned, not attempted: the history itself cannot be sent to the
+      // summary model, so a resend (which only adds to it) fails the same way.
+      // A provider outage or timeout stays `summary_failed`: the next message
+      // retries the compaction.
+      error instanceof SummaryInputTooLargeError ? 'summary_input_too_large' : 'summary_failed',
+      fallback,
+    );
   };
   const recoverSummaryFailure = async (
     messages: AgentMessage[],
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    reason: 'summary_failed' | 'summary_input_too_large',
     fallback?: { session: Session; firstKeptEntryId: string; tokensBefore: number },
   ) => {
     if (signal?.aborted) throw signal.reason ?? new Error('Compaction aborted');
@@ -868,7 +878,7 @@ export function createCompactionRuntime(opts: CreateCompactionRuntimeOptions): C
         fallback.tokensBefore,
         {
           lossy: true,
-          reason: 'summary_failed',
+          reason,
           tokensAfter,
           messagesBefore: event.messagesBefore,
           messagesAfter: event.messagesAfter,
@@ -883,9 +893,9 @@ export function createCompactionRuntime(opts: CreateCompactionRuntimeOptions): C
       return persisted;
     }
     // Stateless callers may continue with an unchanged under-budget view. A
-    // durable session must never send an oversized transcript just because the
-    // summary failed.
-    if (estimate(messages) >= targetTokens) throw new ContextBudgetError('summary_failed');
+    // durable session must never pass an oversized transcript through merely
+    // because summarization failed.
+    if (estimate(messages) >= targetTokens) throw new ContextBudgetError(reason);
     return messages;
   };
   return {

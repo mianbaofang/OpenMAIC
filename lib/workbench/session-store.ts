@@ -29,7 +29,9 @@ import { supportedLocaleOf } from '@/lib/i18n/types';
 import {
   contextBudgetCopyKey,
   contextBudgetHintKey,
+  contextBudgetReason,
 } from '@/lib/agent/runtime/context-budget-error';
+import { SESSION_INTERRUPT_REASONS, SESSION_RESUME_REASONS } from '@/lib/agent-runtime/lifecycle';
 import { isSkillLoadTool, skillLoadId } from './skill-load';
 import {
   defaultWorkbenchTranslator,
@@ -38,6 +40,7 @@ import {
 } from '@/lib/i18n/workbench';
 import { parseElementRefs, type ElementRef } from './element-refs';
 import { parseCourseRefs, type CourseRef } from './course-refs';
+import type { QuestionAnswer } from './question-answer';
 import { appendCourseSighting, courseSightingsOf } from './run-courses';
 import {
   isWorkbenchMaterialMime,
@@ -131,8 +134,12 @@ export interface ChatNode {
   text: string;
   /** Product-owned copy resolved at render time; `text` is the zh fallback. */
   copyKey?: WorkbenchCopyKey;
-  /** User nodes only: display names from `user_message.data.materials`. */
-  materials?: string[];
+  /**
+   * User nodes only: what `user_message.data.materials` attached, by display
+   * name, with the library id and type when the record carries them (older
+   * records hold the name only).
+   */
+  materials?: SentMaterial[];
   /**
    * User nodes only: the slide elements the message pointed at, from
    * `user_message.data.elementRefs`. Read from the durable event so a replayed
@@ -321,6 +328,19 @@ export function sessionBuildsCourse(
 /** The fold's half of the store: everything `foldEvent` may read or write. */
 export interface WorkbenchFold {
   status: SessionStatus;
+  /**
+   * The conversation is over: a run ended because its history is too large
+   * even to be summarized (`CONTEXT_BUDGET_EXCEEDED:summary_input_too_large`).
+   * A resend only adds to that history, so no resend can succeed: the
+   * composer closes and the failure notice offers a new chat instead. The
+   * other context-budget failures are not this: the next message can still
+   * get through (it adds a cut point, or retries a failed summary request),
+   * so the composer stays open beside the same notice. Assigned on EVERY
+   * terminal `session_end` — a later end that is not the block (another
+   * client ran after a model switch, say) clears it — which is what keeps the
+   * flag a pure function of the applied event prefix, replaying exactly.
+   */
+  contextBlocked: boolean;
   lastEventId: number;
   error: string | null;
   courseTitle: string | null;
@@ -632,6 +652,7 @@ export function createInitialSessionState(): WorkbenchSessionState {
     // not arrived yet is presumed running, so the button does not flash SEND
     // before flipping to STOP.
     status: 'idle',
+    contextBlocked: false,
     lastEventId: 0,
     error: null,
     epoch: 0,
@@ -1129,7 +1150,13 @@ export function foldEvent(state: WorkbenchFold, event: WorkbenchEvent): Workbenc
       // A follow-up-driven new run (continuous chat): the user's bubble is
       // already on the timeline from the `user_message` event and the header
       // carries the working state, so the run restart itself is not a row.
-      if (data.reason === 'follow_up') {
+      // A clean step-boundary handoff is the same shape: the previous run
+      // parked at a step boundary mid-answer, nothing failed, and the new
+      // instance simply continues generating — no "resumed" notice either.
+      if (
+        data.reason === SESSION_RESUME_REASONS.followUp ||
+        data.reason === SESSION_RESUME_REASONS.cleanHandoff
+      ) {
         // A new run: do not keep writing into the previous reply.
         next.thinkingKey = null;
         next.assistantKey = null;
@@ -1191,8 +1218,15 @@ export function foldEvent(state: WorkbenchFold, event: WorkbenchEvent): Workbenc
       // handoff / lease lost). The row stays `running`; another instance will
       // claim it and append `session_resumed`. One quiet line is the right
       // register — the user did nothing and needs to do nothing.
+      //
+      // A clean step-boundary handoff is silent: the previous step finished
+      // normally, the next instance will continue seamlessly, and there is
+      // nothing for the user to notice or act on.
       closeWaiting(next);
       next.waitingArmed = false;
+      if ((data as { reason?: string }).reason === SESSION_INTERRUPT_REASONS.cleanHandoff) {
+        break;
+      }
       next.chat = [
         ...next.chat,
         {
@@ -1221,17 +1255,11 @@ export function foldEvent(state: WorkbenchFold, event: WorkbenchEvent): Workbenc
         !messageText.trim() &&
         state.chat.some((node) => node.kind === 'question' && !node.questionAnswered);
       const steer = data.delivery === 'steer' && !blockedByQuestion;
-      // Two shapes exist in the durable log: structured {path, originalName}
-      // and the first PR4 build's string form `materials/x.pdf (display name)`.
+      // Two shapes exist in the durable log: structured {materialId,
+      // originalName, mime} (or the older {path, originalName}) and the first
+      // PR4 build's string form `materials/x.pdf (display name)`.
       const attachments = Array.isArray(data.materials)
-        ? (data.materials as unknown[]).map((m) => {
-            if (typeof m === 'string') {
-              const match = /^([\s\S]+?)（([\s\S]*)）$/.exec(m);
-              return match ? match[2] : m;
-            }
-            const obj = m as { path?: unknown; originalName?: unknown };
-            return obj.originalName ? String(obj.originalName) : String(obj.path ?? '');
-          })
+        ? (data.materials as unknown[]).map(parseSentMaterial)
         : [];
       // Slide elements the message pointed at. The control plane validates and
       // persists this field; replay still treats the durable log as untrusted so
@@ -1840,6 +1868,13 @@ export function foldEvent(state: WorkbenchFold, event: WorkbenchEvent): Workbenc
     case 'session_end': {
       const status = (data.status as SessionStatus) ?? 'succeeded';
       next.status = status;
+      // Assigned on EVERY terminal end, not only the failure: a later clean
+      // end (another client ran after a model switch) must lift the block.
+      {
+        const cause = status === 'failed' ? (data.error ? String(data.error).trim() : '') : '';
+        next.contextBlocked =
+          status === 'failed' && contextBudgetReason(cause) === 'summary_input_too_large';
+      }
       // A run ending is not a conversation ending. Success leaves no mark:
       // the next user bubble is the break. Cancel is a small centered note.
       // Failure stays loud so it cannot be scrolled past.
@@ -2377,6 +2412,8 @@ export async function postWorkbenchMessage(
   materials: WorkbenchMaterial[] = [],
   elementRefs: readonly ElementRef[] = [],
   courseRefs: readonly CourseRef[] = [],
+  /** Set when the message answers an `ask_user` question (`question-answer.ts`). */
+  questionAnswer?: QuestionAnswer,
 ): Promise<{ elementRefsAccepted: boolean; courseRefsAccepted: boolean }> {
   const res = await fetch(`/api/agent/sessions/${encodeURIComponent(sessionId)}/messages`, {
     method: 'POST',
@@ -2389,6 +2426,7 @@ export async function postWorkbenchMessage(
       ...(elementRefs.length ? { elementRefs } : {}),
       ...(courseRefs.length ? { courseRefs } : {}),
       ...interfaceLocale(),
+      ...(questionAnswer ? { questionAnswer } : {}),
     }),
   });
   if (!res.ok) {
@@ -2406,6 +2444,43 @@ export async function postWorkbenchMessage(
 }
 
 /** A durable material asset selected in a workbench composer. */
+/** A file a sent message carried, as its bubble shows it. */
+export interface SentMaterial {
+  name: string;
+  /** The library material, when the record names it: its original can be shown. */
+  materialId?: string;
+  mime?: string;
+}
+
+/** One entry of `user_message.data.materials`, in any shape the durable log holds. */
+export function parseSentMaterial(entry: unknown): SentMaterial {
+  if (typeof entry === 'string') {
+    const match = /^([\s\S]+?)（([\s\S]*)）$/.exec(entry);
+    return { name: match ? match[2] : entry };
+  }
+  const obj = (entry && typeof entry === 'object' ? entry : {}) as {
+    path?: unknown;
+    originalName?: unknown;
+    materialId?: unknown;
+    mime?: unknown;
+  };
+  const name = obj.originalName ? String(obj.originalName) : String(obj.path ?? '');
+  return {
+    name,
+    ...(typeof obj.materialId === 'string' && obj.materialId ? { materialId: obj.materialId } : {}),
+    ...(typeof obj.mime === 'string' && obj.mime ? { mime: obj.mime } : {}),
+  };
+}
+
+/** What the bubble of a message about to be sent shows for a staged material. */
+export function sentMaterialOf(material: WorkbenchMaterial): SentMaterial {
+  return {
+    name: material.name,
+    materialId: material.materialId,
+    ...(material.mimeType ? { mime: material.mimeType } : {}),
+  };
+}
+
 export interface WorkbenchMaterial {
   materialId: string;
   name: string;
@@ -2464,6 +2539,18 @@ export class WorkbenchMaterialUploadError extends Error {
     return limit === undefined
       ? t('workbench.material.fileTooLarge')
       : t('workbench.material.fileTooLargeWithLimit', { limit });
+  }
+
+  /** `userMessage` in a few words, for a line too narrow for the sentence. */
+  briefMessage(t: WorkbenchTranslator, locale: string): string {
+    if (this.status === 415) return t('workbench.material.briefUnsupportedType');
+    if (this.status === 429) return t('workbench.material.briefQuotaExceeded');
+    if (this.status === 507) return t('workbench.material.briefStorageFull');
+    if (this.status !== 413) return this.message;
+    const limit = formatMaterialUploadLimit(this.maxBytes, locale);
+    return limit === undefined
+      ? t('workbench.material.briefTooLarge')
+      : t('workbench.material.briefTooLargeWithLimit', { limit });
   }
 }
 

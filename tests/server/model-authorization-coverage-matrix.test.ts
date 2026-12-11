@@ -34,8 +34,8 @@ vi.mock('@/lib/pbl/v2/api/sse', () => ({
   },
 }));
 vi.mock('@/lib/pbl/v2/api/locale', () => ({ applyRequestLocaleToProject: () => {} }));
-vi.mock('@/lib/media/image-providers', async (original) => ({
-  ...(await original<typeof import('@/lib/media/image-providers')>()),
+vi.mock('@/lib/server/media/image-registry', async (original) => ({
+  ...(await original<typeof import('@/lib/server/media/image-registry')>()),
   generateImage: async () => {
     mocks.upstream();
     return { url: 'https://cdn.example/image.png', width: 1024, height: 1024 };
@@ -45,8 +45,8 @@ vi.mock('@/lib/media/image-providers', async (original) => ({
     return { success: true, message: 'OK' };
   },
 }));
-vi.mock('@/lib/media/video-providers', async (original) => ({
-  ...(await original<typeof import('@/lib/media/video-providers')>()),
+vi.mock('@/lib/server/media/video-registry', async (original) => ({
+  ...(await original<typeof import('@/lib/server/media/video-registry')>()),
   generateVideo: async () => {
     mocks.upstream();
     return { url: 'https://cdn.example/video.mp4', duration: 5 };
@@ -202,9 +202,8 @@ function request(
     body: JSON.stringify(body),
   });
 }
-function chatBody(model: string) {
+function chatBody(_model: string) {
   return {
-    model: `openai:${model}`,
     messages: [],
     storeState: { scenes: [] },
     config: {
@@ -290,36 +289,31 @@ const ROUTES: RouteCase[] = [
   },
   {
     path: 'generate/tts',
-    invoke: async (m) =>
+    invoke: async () =>
       (await import('@/app/api/generate/tts/route')).POST(
         request('/api/generate/tts', {
           text: 'Hello',
           audioId: 'a',
-          ttsProviderId: 'openai-tts',
-          ttsModelId: m,
           ttsVoice: 'alloy',
         }),
       ),
   },
   {
     path: 'generate/voice',
-    invoke: async (m) =>
+    invoke: async () =>
       (await import('@/app/api/generate/voice/route')).POST(
         request('/api/generate/voice', {
-          providerId: 'openai-tts',
+          expectedProviderId: 'openai-tts',
           voiceId: 'voice',
-          ttsModelId: m,
           referenceAudioBase64: 'AQ==',
         }),
       ),
   },
   {
     path: 'transcription',
-    invoke: async (m) => {
+    invoke: async () => {
       const form = new FormData();
       form.set('audio', new File([new Uint8Array([1])], 'a.wav'));
-      form.set('providerId', 'openai-whisper');
-      form.set('modelId', m);
       return (await import('@/app/api/transcription/route')).POST(
         new NextRequest('http://localhost/api/transcription', { method: 'POST', body: form }),
       );
@@ -585,8 +579,6 @@ describe('server model authorization coverage matrix', () => {
     ).POST(
       request('/api/chat/pi', {
         ...chatBody('allowed'),
-        webSearchProviderId: 'claude',
-        webSearchModelId: 'unlisted',
       }),
     );
     expect(response.status).toBe(403);

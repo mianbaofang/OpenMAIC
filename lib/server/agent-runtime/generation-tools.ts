@@ -528,6 +528,12 @@ export function buildGenerationTools(deps: GenerationToolDeps): AgentTool<never,
       });
       if (!built) return result('Page assembly failed; nothing was written.', {}, true);
       const scene = built as Scene;
+      const runtimeFeedback = await interactiveRuntimeFeedback(
+        deps.checkInteractiveRuntime,
+        scene,
+        doc.stage,
+        signal ?? deps.abortSignal,
+      );
       // The page's outline entry travels with it, so a course the agent grows
       // never keeps a snapshot that describes only its original plan. The page
       // is what this call owes: a snapshot that cannot be written is reported.
@@ -565,12 +571,6 @@ export function buildGenerationTools(deps: GenerationToolDeps): AgentTool<never,
         ...(skillViolations.length ? { skillViolations } : {}),
         detail: `page ${scene.order} persisted`,
       });
-      const runtimeFeedback = await interactiveRuntimeFeedback(
-        deps.checkInteractiveRuntime,
-        persisted,
-        doc.stage,
-        signal ?? deps.abortSignal,
-      );
       return result(
         `Page ${scene.order} "${scene.title}" persisted.${
           skillViolations.length

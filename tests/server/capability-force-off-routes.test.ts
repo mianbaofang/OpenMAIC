@@ -15,8 +15,8 @@ const mocks = vi.hoisted(() => ({
   transcribeAudio: vi.fn(),
 }));
 
-vi.mock('@/lib/media/image-providers', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/lib/media/image-providers')>();
+vi.mock('@/lib/server/media/image-registry', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/server/media/image-registry')>();
   return {
     ...actual,
     generateImage: mocks.generateImage,
@@ -24,8 +24,8 @@ vi.mock('@/lib/media/image-providers', async (importOriginal) => {
   };
 });
 
-vi.mock('@/lib/media/video-providers', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/lib/media/video-providers')>();
+vi.mock('@/lib/server/media/video-registry', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/server/media/video-registry')>();
   return {
     ...actual,
     generateVideo: mocks.generateVideo,
@@ -183,7 +183,7 @@ describe('capability force-off route guards (#665)', () => {
       expect(mocks.generateImage).not.toHaveBeenCalled();
     });
 
-    it('normalizes GPT Image 2 requests before calling the image provider', async () => {
+    it('sizes GPT Image 2 requests for the model before calling the image provider', async () => {
       await deployment({
         providers: { media: { preset: 'openai-image', apiKey: 'key' } },
         slots: { image: 'media:gpt-image-2' },
@@ -200,8 +200,32 @@ describe('capability force-off route guards (#665)', () => {
       expect(res.status).toBe(200);
       expect(mocks.generateImage).toHaveBeenCalledWith(
         expect.objectContaining({ providerId: 'openai-image', model: 'gpt-image-2' }),
-        expect.objectContaining({ width: 1536, height: 1024 }),
+        expect.objectContaining({ width: 1536, height: 864 }),
       );
+    });
+
+    it('answers 400 for a size the model does not take, without calling the provider', async () => {
+      await deployment({
+        providers: { media: { preset: 'openai-image', apiKey: 'key' } },
+        slots: { image: 'media:gpt-image-2' },
+      });
+      const { POST } = await import('@/app/api/generate/image/route');
+
+      const res = await POST(
+        jsonRequest('http://localhost/api/generate/image', {
+          prompt: 'a plant',
+          width: 1024,
+          height: 576,
+        }),
+      );
+      const json = await res.json();
+
+      expect(res.status).toBe(400);
+      expect(json).toMatchObject({ success: false, errorCode: 'INVALID_REQUEST' });
+      // What the model accepts, never which provider or model it is.
+      expect(json.error).toContain('Unsupported image size: size 1024x576 is not supported');
+      expect(json.error).not.toMatch(/openai|gpt/i);
+      expect(mocks.generateImage).not.toHaveBeenCalled();
     });
 
     it('POST /api/verify-image-provider returns 403 for a force-disabled provider', async () => {
@@ -223,6 +247,25 @@ describe('capability force-off route guards (#665)', () => {
       expect(json).toMatchObject({ success: false, errorCode: 'PROVIDER_DISABLED' });
       expect(mocks.testImageConnectivity).not.toHaveBeenCalled();
     });
+
+    it('POST /api/verify-image-provider reaches the provider when it is enabled', async () => {
+      await deployment({
+        providers: { media: { preset: 'openai-image', apiKey: 'key', models: ['gpt-image-2'] } },
+      });
+      const { POST } = await import('@/app/api/verify-image-provider/route');
+
+      const res = await POST(
+        jsonRequest('http://localhost/api/verify-image-provider', {
+          provider: 'media',
+          model: 'gpt-image-2',
+        }),
+      );
+
+      expect(res.status).toBe(200);
+      expect(mocks.testImageConnectivity).toHaveBeenCalledWith(
+        expect.objectContaining({ providerId: 'openai-image', model: 'gpt-image-2' }),
+      );
+    });
   });
 
   describe('video', () => {
@@ -242,6 +285,24 @@ describe('capability force-off route guards (#665)', () => {
       expect(res.status).toBe(403);
       expect(json).toMatchObject({ success: false, errorCode: 'PROVIDER_DISABLED' });
       expect(mocks.generateVideo).not.toHaveBeenCalled();
+    });
+
+    it('POST /api/generate/video reaches the provider when it is enabled', async () => {
+      await deployment({
+        providers: { media: { preset: 'grok-video', apiKey: 'key' } },
+        slots: { video: 'media:grok-imagine-video' },
+      });
+      const { POST } = await import('@/app/api/generate/video/route');
+
+      const res = await POST(
+        jsonRequest('http://localhost/api/generate/video', { prompt: 'a cat' }),
+      );
+
+      expect(res.status).toBe(200);
+      expect(mocks.generateVideo).toHaveBeenCalledWith(
+        expect.objectContaining({ providerId: 'grok-video', model: 'grok-imagine-video' }),
+        expect.objectContaining({ prompt: 'a cat' }),
+      );
     });
 
     it('does not pick a disabled provider as the server default (MISSING_PROVIDER)', async () => {
@@ -280,10 +341,31 @@ describe('capability force-off route guards (#665)', () => {
       expect(json).toMatchObject({ success: false, errorCode: 'PROVIDER_DISABLED' });
       expect(mocks.testVideoConnectivity).not.toHaveBeenCalled();
     });
+
+    it('POST /api/verify-video-provider reaches the provider when it is enabled', async () => {
+      await deployment({
+        providers: {
+          media: { preset: 'grok-video', apiKey: 'key', models: ['grok-imagine-video'] },
+        },
+      });
+      const { POST } = await import('@/app/api/verify-video-provider/route');
+
+      const res = await POST(
+        jsonRequest('http://localhost/api/verify-video-provider', {
+          provider: 'media',
+          model: 'grok-imagine-video',
+        }),
+      );
+
+      expect(res.status).toBe(200);
+      expect(mocks.testVideoConnectivity).toHaveBeenCalledWith(
+        expect.objectContaining({ providerId: 'grok-video', model: 'grok-imagine-video' }),
+      );
+    });
   });
 
   describe('asr (transcription)', () => {
-    it('POST /api/transcription returns 403 PROVIDER_DISABLED for a force-disabled provider', async () => {
+    it('POST /api/transcription refuses a retired provider field before slot resolution', async () => {
       vi.stubEnv('ASR_OPENAI_API_KEY', 'sk-asr');
       vi.stubEnv('ASR_OPENAI_ENABLED', 'false');
       const { POST } = await import('@/app/api/transcription/route');
@@ -291,8 +373,8 @@ describe('capability force-off route guards (#665)', () => {
       const res = await POST(transcriptionRequest('openai-whisper'));
       const json = await res.json();
 
-      expect(res.status).toBe(403);
-      expect(json).toMatchObject({ success: false, errorCode: 'PROVIDER_DISABLED' });
+      expect(res.status).toBe(400);
+      expect(json).toMatchObject({ success: false, errorCode: 'INVALID_REQUEST' });
       expect(mocks.transcribeAudio).not.toHaveBeenCalled();
     });
 

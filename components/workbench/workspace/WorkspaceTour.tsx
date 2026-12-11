@@ -133,7 +133,9 @@ export function WorkspaceTour({
   onEnd,
   onSendExample,
   doneLabel = 'workspace.tour.done',
+  exitBackdropClassName,
   onStart,
+  onStepChange,
   copy = 'workspace.tour',
 }: {
   readonly steps: readonly TourStep[];
@@ -144,8 +146,12 @@ export function WorkspaceTour({
   readonly onSendExample: (prompt: string) => void;
   /** The last step's button. */
   readonly doneLabel?: string;
+  /** Hand the dimmed page directly to the next modal without revealing the workbench between them. */
+  readonly exitBackdropClassName?: string;
   /** The tour is on screen (the host keeps it up while it moves the workspace). */
   readonly onStart?: () => void;
+  /** The visible step, cleared when the tour yields, leaves or unmounts. */
+  readonly onStepChange?: (step: string | null) => void;
   /** Where each step's `<id>.title` and `<id>.body` live, for a tour of another surface. */
   readonly copy?: string;
 }) {
@@ -172,6 +178,11 @@ export function WorkspaceTour({
 
   const step = steps[index];
   const last = index === steps.length - 1;
+  useLayoutEffect(() => {
+    if (yielded || leaving || !onStepChange) return;
+    onStepChange(step.id);
+    return () => onStepChange(null);
+  }, [step.id, yielded, leaving, onStepChange]);
 
   // Playing: hints that would open under the tour wait; focus comes back after.
   useLayoutEffect(() => {
@@ -429,10 +440,14 @@ export function WorkspaceTour({
       className={cn('ws-tour', leaving && 'ws-tour-leaving', yielded && 'ws-tour-yielded')}
       data-testid="workspace-tour"
       data-step={step.id}
+      data-keep-backdrop={exitBackdropClassName && leaving ? '' : undefined}
       data-yielded={yielded || undefined}
       // Out of the accessibility tree too while a dialog is over it.
       inert={yielded || undefined}
     >
+      {exitBackdropClassName && leaving && (
+        <div aria-hidden="true" className={cn('ws-tour-exit-backdrop', exitBackdropClassName)} />
+      )}
       {/* Takes every pointer, so the page under the mask stays still -- all but
           the lit box, on a step whose lit element takes its own click. */}
       {step.passThrough && lit && !waiting ? (
