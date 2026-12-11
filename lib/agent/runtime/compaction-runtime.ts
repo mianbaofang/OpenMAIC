@@ -832,7 +832,7 @@ export function createCompactionRuntime(opts: CreateCompactionRuntimeOptions): C
     trace.lastSummaryFailure = failure;
     // Metadata only: never the summarized history, the prompt, or a summary.
     console.warn('[compaction] summary failed; checking context budget', failure);
-<    return recoverSummaryFailure(
+    return recoverSummaryFailure(
       messages,
       signal,
       // Planned, not attempted: the history itself cannot be sent to the
